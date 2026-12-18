@@ -36,7 +36,7 @@ export class SessionController {
    * GET /sessions/:sessionId - Find specific session
    */
   static findSession = asyncHandler(async (req: Request, res: Response) => {
-    const { sessionId } = req.params;
+    const sessionId = String(req.params.sessionId);
     const sessions = WhatsAppService.getSessions();
     
     if (sessions.has(sessionId)) {
@@ -60,7 +60,7 @@ export class SessionController {
    * GET /sessions/:sessionId/status - Get session status
    */
   static getSessionStatus = asyncHandler(async (req: Request, res: Response) => {
-    const { sessionId } = req.params;
+    const sessionId = String(req.params.sessionId);
     const sessions = WhatsAppService.getSessions();
     const sessionQRs = WhatsAppService.getSessionQRs();
     
@@ -81,7 +81,7 @@ export class SessionController {
    * GET /sessions/:sessionId/credentials - Get session credentials/user info
    */
   static getCredentials = asyncHandler(async (req: Request, res: Response) => {
-    const { sessionId } = req.params;
+    const sessionId = String(req.params.sessionId);
     const sessions = WhatsAppService.getSessions();
     
     if (!sessions.has(sessionId)) {
@@ -132,7 +132,7 @@ export class SessionController {
       res.status(500).json({
         success: false,
         message: 'Failed to get credentials',
-        error: (error as Error).message
+        ...(process.env.NODE_ENV === 'development' ? { error: (error as Error).message } : {})
       });
     }
   });
@@ -141,7 +141,7 @@ export class SessionController {
    * GET /sessions/:sessionId/qr - Get QR code for session
    */
   static getQRCode = asyncHandler(async (req: Request, res: Response) => {
-    const { sessionId } = req.params;
+    const sessionId = String(req.params.sessionId);
     const sessions = WhatsAppService.getSessions();
     const sessionQRs = WhatsAppService.getSessionQRs();
     
@@ -188,7 +188,27 @@ export class SessionController {
    * POST /sessions/add - Add new session
    */
   static addSession = asyncHandler(async (req: Request, res: Response) => {
-    const { sessionId, ...options }: SessionCreateRequest = req.body;
+    const {
+      sessionId,
+      browser,
+      connectTimeoutMs,
+      defaultQueryTimeoutMs,
+      keepAliveIntervalMs
+    }: SessionCreateRequest = req.body;
+
+    const safeOptions: Record<string, unknown> = {};
+    if (Array.isArray(browser) && browser.length === 3 && browser.every((v) => typeof v === 'string')) {
+      safeOptions.browser = browser;
+    }
+    if (typeof connectTimeoutMs === 'number' && Number.isFinite(connectTimeoutMs)) {
+      safeOptions.connectTimeoutMs = Math.min(120000, Math.max(5000, connectTimeoutMs));
+    }
+    if (typeof defaultQueryTimeoutMs === 'number' && Number.isFinite(defaultQueryTimeoutMs)) {
+      safeOptions.defaultQueryTimeoutMs = Math.min(120000, Math.max(5000, defaultQueryTimeoutMs));
+    }
+    if (typeof keepAliveIntervalMs === 'number' && Number.isFinite(keepAliveIntervalMs)) {
+      safeOptions.keepAliveIntervalMs = Math.min(120000, Math.max(5000, keepAliveIntervalMs));
+    }
     
     if (!sessionId) {
       return res.status(400).json({
@@ -206,6 +226,14 @@ export class SessionController {
     
     const sessions = WhatsAppService.getSessions();
     const sessionQRs = WhatsAppService.getSessionQRs();
+    const maxSessions = Math.max(1, parseInt(process.env.MAX_SESSIONS || '10', 10) || 10);
+
+    if (!sessions.has(sessionId) && sessions.size >= maxSessions) {
+      return res.status(429).json({
+        success: false,
+        message: `Maximum number of concurrent sessions (${maxSessions}) reached`
+      });
+    }
     
     // Check if session already exists
     if (sessions.has(sessionId)) {
@@ -239,8 +267,8 @@ export class SessionController {
     console.log(`[${sessionId}] Creating new WhatsApp connection...`);
     
     try {
-      // Create or recreate the session
-      await WhatsAppService.createConnection(sessionId, options);
+      // Create or recreate the session with whitelisted options only
+      await WhatsAppService.createConnection(sessionId, safeOptions);
       
       // Wait for QR code generation
       const qrResult = await WhatsAppService.waitForQR(sessionId);
@@ -277,13 +305,17 @@ export class SessionController {
             message: 'You can retry by calling this endpoint again',
             recommendation: 'Wait a few seconds before retrying'
           },
-          debug: {
-            hasSession: !!session,
-            hasSocket: !!session?.socket,
-            hasWebSocket: !!session?.socket?.ws,
-            timeoutAfter: '40 seconds',
-            suggestion: 'Try deleting and recreating the session if this persists'
-          }
+          ...(process.env.NODE_ENV === 'development'
+            ? {
+                debug: {
+                  hasSession: !!session,
+                  hasSocket: !!session?.socket,
+                  hasWebSocket: !!session?.socket?.ws,
+                  timeoutAfter: '40 seconds',
+                  suggestion: 'Try deleting and recreating the session if this persists'
+                }
+              }
+            : {})
         });
       }
     } catch (error) {
@@ -299,7 +331,7 @@ export class SessionController {
       res.status(500).json({
         success: false,
         message: 'Failed to add session',
-        error: (error as Error).message,
+        ...(process.env.NODE_ENV === 'development' ? { error: (error as Error).message } : {}),
         sessionId: sessionId,
         retry: {
           available: true,
@@ -313,7 +345,7 @@ export class SessionController {
    * DELETE /sessions/:sessionId - Delete session
    */
   static deleteSession = asyncHandler(async (req: Request, res: Response) => {
-    const { sessionId } = req.params;
+    const sessionId = String(req.params.sessionId);
     
     try {
       await WhatsAppService.deleteSession(sessionId);
@@ -327,7 +359,7 @@ export class SessionController {
       res.status(500).json({
         success: false,
         message: 'Failed to delete session',
-        error: (error as Error).message
+        ...(process.env.NODE_ENV === 'development' ? { error: (error as Error).message } : {})
       });
     }
   });
@@ -337,11 +369,13 @@ export class SessionController {
    */
   static getSessionsHistory = asyncHandler(async (req: Request, res: Response) => {
     const { page = '1', limit = '20' } = req.query;
+    const parsedPage = Math.max(1, parseInt(String(page), 10) || 1);
+    const parsedLimit = Math.min(100, Math.max(1, parseInt(String(limit), 10) || 20));
     
     try {
       const result = await DatabaseService.getSessionsHistory(
-        parseInt(page as string), 
-        parseInt(limit as string)
+        parsedPage,
+        parsedLimit
       );
       
       res.json({
@@ -353,7 +387,7 @@ export class SessionController {
       res.status(500).json({
         success: false,
         message: 'Failed to fetch sessions history',
-        error: (error as Error).message
+        ...(process.env.NODE_ENV === 'development' ? { error: (error as Error).message } : {})
       });
     }
   });

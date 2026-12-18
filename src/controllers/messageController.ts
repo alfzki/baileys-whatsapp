@@ -7,7 +7,17 @@ import {
 } from '@/types/index.js';
 import { WhatsAppService, DatabaseService } from '@/services/index.js';
 import { formatPhoneNumber, extractPhoneNumber, sleep, randomDelay, getBulkMessageDelayConfig } from '@/utils/index.js';
+import { sanitizeMessagePayload, sanitizeSendOptions } from '@/utils/safeMedia.js';
 import { asyncHandler } from '@/middleware/index.js';
+
+const MAX_BULK_MESSAGES = 100;
+const isDev = () => process.env.NODE_ENV === 'development';
+
+function parseBoundedInt(raw: unknown, fallback: number, min: number, max: number): number {
+  const n = typeof raw === 'string' || typeof raw === 'number' ? parseInt(String(raw), 10) : NaN;
+  if (!Number.isFinite(n) || Number.isNaN(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+}
 
 /**
  * Message Controller
@@ -18,7 +28,7 @@ export class MessageController {
    * POST /:sessionId/messages/send - Send single message
    */
   static sendMessage = asyncHandler(async (req: Request, res: Response) => {
-    const { sessionId } = req.params;
+    const sessionId = String(req.params.sessionId);
     const { jid, type, message, options = {} }: SendMessageRequest = req.body;
     
     const sessions = WhatsAppService.getSessions();
@@ -37,6 +47,17 @@ export class MessageController {
         message: 'JID and message are required'
       });
     }
+
+    let sanitizedMessage: Record<string, unknown>;
+    try {
+      sanitizedMessage = await sanitizeMessagePayload(message);
+    } catch (validationError) {
+      return res.status(400).json({
+        success: false,
+        message: (validationError as Error).message
+      });
+    }
+    const safeOptions = sanitizeSendOptions(options);
     
     try {
       let targetJid = jid;
@@ -47,8 +68,8 @@ export class MessageController {
       const result = await WhatsAppService.sendMessage(
         sessionId, 
         targetJid, 
-        message, 
-        options
+        sanitizedMessage, 
+        safeOptions
       );
       
       res.json({
@@ -60,7 +81,7 @@ export class MessageController {
       res.status(500).json({
         success: false,
         message: 'Failed to send message',
-        error: (error as Error).message
+        ...(isDev() ? { error: (error as Error).message } : {})
       });
     }
   });
@@ -69,7 +90,7 @@ export class MessageController {
    * POST /:sessionId/messages/send/bulk - Send bulk messages
    */
   static sendBulkMessages = asyncHandler(async (req: Request, res: Response) => {
-    const { sessionId } = req.params;
+    const sessionId = String(req.params.sessionId);
     const messages: BulkMessageRequest[] = req.body;
     
     const sessions = WhatsAppService.getSessions();
@@ -88,6 +109,13 @@ export class MessageController {
         message: 'Request body must be an array of messages'
       });
     }
+
+    if (messages.length > MAX_BULK_MESSAGES) {
+      return res.status(400).json({
+        success: false,
+        message: `Bulk message limit exceeded (maximum ${MAX_BULK_MESSAGES} messages per request)`
+      });
+    }
     
     const results = [];
     const errors = [];
@@ -97,9 +125,22 @@ export class MessageController {
     
     try {
       for (let i = 0; i < messages.length; i++) {
-        const { jid, type, message, options = {} } = messages[i];
+        const item = messages[i];
+        if (!item || typeof item !== 'object' || Array.isArray(item)) {
+          errors.push({ index: i, error: 'Each bulk message entry must be an object' });
+          continue;
+        }
+        const { jid, type, message, options = {} } = item;
         
         try {
+          if (!jid || !message) {
+            errors.push({ index: i, error: 'JID and message are required' });
+            continue;
+          }
+
+          const sanitizedMessage = await sanitizeMessagePayload(message);
+          const safeOptions = sanitizeSendOptions(options);
+
           if (i > 0) {
             // Enforce minimum delay of 10-15 seconds between messages for safety
             // This prevents WhatsApp from flagging bulk messages as spam
@@ -116,15 +157,15 @@ export class MessageController {
           const result = await WhatsAppService.sendMessage(
             sessionId, 
             targetJid, 
-            message, 
-            options
+            sanitizedMessage, 
+            safeOptions
           );
           
           results.push({ index: i, result });
         } catch (error) {
           errors.push({ 
             index: i, 
-            error: (error as Error).message 
+            error: isDev() ? (error as Error).message : 'Failed to send message'
           });
         }
       }
@@ -139,7 +180,7 @@ export class MessageController {
       res.status(500).json({
         success: false,
         message: 'Failed to send bulk messages',
-        error: (error as Error).message
+        ...(isDev() ? { error: (error as Error).message } : {})
       });
     }
   });
@@ -148,7 +189,8 @@ export class MessageController {
    * GET /:sessionId/chats/:jid? - Get chat history
    */
   static getChatHistory = asyncHandler(async (req: Request, res: Response) => {
-    const { sessionId, jid } = req.params;
+    const sessionId = String(req.params.sessionId);
+    const jid = req.params.jid ? String(req.params.jid) : undefined;
     const { page = '1', limit = '25', cursor }: ChatHistoryQuery = req.query;
     
     try {
@@ -158,12 +200,16 @@ export class MessageController {
         phoneNumber = extractPhoneNumber(jid);
       }
       
+      const parsedPage = parseBoundedInt(page, 1, 1, 10000);
+      const parsedLimit = parseBoundedInt(limit, 25, 1, 100);
+      const parsedCursor = cursor !== undefined ? parseBoundedInt(cursor, 0, 1, Number.MAX_SAFE_INTEGER) : undefined;
+
       const result = await DatabaseService.getChatHistory(
         sessionId,
         phoneNumber,
-        parseInt(page),
-        parseInt(limit),
-        cursor ? parseInt(cursor) : undefined
+        parsedPage,
+        parsedLimit,
+        parsedCursor && parsedCursor > 0 ? parsedCursor : undefined
       );
       
       res.json({
@@ -175,7 +221,7 @@ export class MessageController {
       res.status(500).json({
         success: false,
         message: 'Failed to fetch chat history',
-        error: (error as Error).message
+        ...(isDev() ? { error: (error as Error).message } : {})
       });
     }
   });
@@ -184,7 +230,7 @@ export class MessageController {
    * GET /:sessionId/contacts - Get contact list
    */
   static getContacts = asyncHandler(async (req: Request, res: Response) => {
-    const { sessionId } = req.params;
+    const sessionId = String(req.params.sessionId);
     const { limit = '25', cursor, search } = req.query;
     
     const sessions = WhatsAppService.getSessions();
@@ -211,7 +257,7 @@ export class MessageController {
       res.status(500).json({
         success: false,
         message: 'Failed to fetch contacts',
-        error: (error as Error).message
+        ...(isDev() ? { error: (error as Error).message } : {})
       });
     }
   });
@@ -220,7 +266,7 @@ export class MessageController {
    * POST /:sessionId/messages/poll - Send poll message to group
    */
   static sendPoll = asyncHandler(async (req: Request, res: Response) => {
-    const { sessionId } = req.params;
+    const sessionId = String(req.params.sessionId);
     const { jid, type, name, options, selectableCount = 1 }: PollRequest = req.body;
     
     const sessions = WhatsAppService.getSessions();
@@ -288,7 +334,7 @@ export class MessageController {
       res.status(500).json({
         success: false,
         message: 'Failed to send poll',
-        error: (error as Error).message
+        ...(isDev() ? { error: (error as Error).message } : {})
       });
     }
   });
@@ -297,7 +343,7 @@ export class MessageController {
    * GET /:sessionId/groups - Get list of groups
    */
   static getGroups = asyncHandler(async (req: Request, res: Response) => {
-    const { sessionId } = req.params;
+    const sessionId = String(req.params.sessionId);
     
     const sessions = WhatsAppService.getSessions();
     const sessionData = sessions.get(sessionId);
@@ -322,7 +368,7 @@ export class MessageController {
       res.status(500).json({
         success: false,
         message: 'Failed to fetch groups',
-        error: (error as Error).message
+        ...(isDev() ? { error: (error as Error).message } : {})
       });
     }
   });
